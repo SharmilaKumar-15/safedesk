@@ -1,0 +1,76 @@
+# Start everything:  docker compose up --build
+# Then open:         http://localhost:8080
+
+x-backend: &backend
+  build: ./backend
+  image: safedesk-backend
+  environment: &backend-env
+    DATABASE_URL: postgresql+psycopg://safedesk:safedesk@db:5432/safedesk
+    RABBITMQ_URL: amqp://safedesk:safedesk@rabbitmq:5672/%2F
+    DEMO_BUSINESS_URL: http://api:8000/demo-business
+    ACTION_ALLOWED_HOSTS: ${ACTION_ALLOWED_HOSTS:-api}
+    DEMO_MODE: ${DEMO_MODE:-true}
+    SECRET_KEY: ${SECRET_KEY:-demo-only-secret-change-me}
+    LLM_PROVIDER: ${LLM_PROVIDER:-demo}
+    LLM_MODEL: ${LLM_MODEL:-claude-opus-5-6}
+    ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: safedesk
+      POSTGRES_PASSWORD: safedesk
+      POSTGRES_DB: safedesk
+    ports: ["127.0.0.1:5433:5432"]
+    volumes: [db-data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U safedesk"]
+      interval: 3s
+      retries: 20
+
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: safedesk
+      RABBITMQ_DEFAULT_PASS: safedesk
+    ports: ["127.0.0.1:5673:5672", "127.0.0.1:15673:15672"]
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 5s
+      retries: 20
+
+  # Runs once: creates the tables and adds the demo businesses.
+  setup:
+    <<: *backend
+    command: sh -c "alembic upgrade head && python -m app.demo.seed"
+    depends_on:
+      db: { condition: service_healthy }
+
+  api:
+    <<: *backend
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+    ports: ["127.0.0.1:8000:8000"]
+    depends_on:
+      setup: { condition: service_completed_successfully }
+      rabbitmq: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 5s
+      retries: 20
+
+  # Handle more runs at once:  docker compose up --scale worker=3
+  worker:
+    <<: *backend
+    command: python -m app.worker
+    depends_on:
+      api: { condition: service_healthy }
+
+  web:
+    build: ./frontend
+    ports: ["127.0.0.1:8080:80"]
+    depends_on:
+      api: { condition: service_healthy }
+
+volumes:
+  db-data:
